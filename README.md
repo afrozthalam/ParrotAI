@@ -103,4 +103,4 @@ Once the loading overlay disappears (which means the background Chrome tab has s
 
 ## 📜 Credits
 * **Created by**: Afroz Alam
-* **Contact Email**: [codefather.inbox@gmail.com](mailto:codefather.inbox@gmail.com)
+* **Contact Email**: [inbox.afrozalam@gmail.com](mailto:inbox.afrozalam@gmail.com)
