@@ -1982,4 +1982,27 @@ input[type="range"]::-webkit-slider-thumb:hover {
     }
 }
 
+/* Background Engine Notice Banner */
+.engine-notice-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 14px;
+    margin-top: 14px;
+    background: rgba(74, 222, 167, 0.06);
+    border: 1px solid rgba(74, 222, 167, 0.2);
+    border-radius: var(--border-radius-sm);
+    color: var(--text-muted);
+    font-size: 0.82rem;
+    line-height: 1.45;
+}
+
+.engine-notice-banner i {
+    color: var(--primary);
+    font-size: 0.95rem;
+    margin-top: 2px;
+    flex-shrink: 0;
+}
+
+
 

@@ -1,3 +1,8 @@
+import sys
+import atexit
+import signal
+import subprocess
+import ctypes
 import json
 import os
 import uuid
@@ -22,6 +27,65 @@ def is_internet_available() -> bool:
         return True
     except:
         return False
+
+# Global variables for perchancy Client, active browser PIDs, and persistent page reference
+client_instance = None
+active_browser_pids = set()
+_cleanup_lock = threading.Lock()
+_cleaned_up = False
+
+def cleanup_all_browsers():
+    global client_instance, _cleaned_up
+    with _cleanup_lock:
+        if _cleaned_up:
+            return
+        _cleaned_up = True
+        print("[SHUTDOWN] Terminating all background Chrome instances...")
+        if client_instance:
+            try:
+                client_instance.close()
+            except Exception:
+                pass
+            client_instance = None
+
+        # Forcefully terminate any remaining tracked Chrome processes
+        for pid in list(active_browser_pids):
+            try:
+                if os.name == 'nt':
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+        active_browser_pids.clear()
+        print("[SHUTDOWN] All background browser instances successfully terminated.")
+
+# Register atexit and signal handlers
+atexit.register(cleanup_all_browsers)
+
+def _signal_handler(sig, frame):
+    cleanup_all_browsers()
+    sys.exit(0)
+
+try:
+    signal.signal(signal.SIGINT, _signal_handler)
+    signal.signal(signal.SIGTERM, _signal_handler)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _signal_handler)
+except Exception:
+    pass
+
+# Windows console close handler (catches clicking 'X' on terminal)
+if os.name == 'nt':
+    try:
+        _PHANDLER_ROUTINE = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_ulong)
+        def _console_ctrl_handler(dwCtrlType):
+            cleanup_all_browsers()
+            return False
+        _ctrl_handler_ref = _PHANDLER_ROUTINE(_console_ctrl_handler)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(_ctrl_handler_ref, True)
+    except Exception as e:
+        print("[SHUTDOWN-HOOK] Could not register console handler:", e)
 
 # 1. Apply Perchancy Monkeypatch BEFORE client initialization
 import perchancy
@@ -68,6 +132,9 @@ def custom_init_driver(self, proxy=None):
         options.set_proxy(proxy)
 
     self.page = perchancy.core.ChromiumPage(options)
+    if hasattr(self.page, 'process_id') and self.page.process_id:
+        active_browser_pids.add(self.page.process_id)
+        print(f"[PROXY-PATCH] Tracked background browser PID: {self.page.process_id}")
     self.page.get("about:blank")
     
     if not self.headless:
@@ -83,18 +150,15 @@ def custom_init_driver(self, proxy=None):
 # Patch the library!
 perchancy.core.BrowserCore.init_driver = custom_init_driver
 
-
-# Global variables for perchancy Client and persistent page reference
-client_instance = None
-
 # Background browser pool initialization signaling
 pool_initialized = threading.Event()
 pool_error = None
 tab_pool = []
 
 def initialize_browser_client():
-    global client_instance, tab_pool, pool_error
+    global client_instance, tab_pool, pool_error, _cleaned_up
     try:
+        _cleaned_up = False
         print("[STARTUP-THREAD] Starting persistent Perchance headful client...")
         pool_initialized.clear()
         pool_error = None
@@ -108,6 +172,33 @@ def initialize_browser_client():
         print("[STARTUP-THREAD] Warming up primary generator tab...")
         tab = client_instance.core.page
         tab.get("https://perchance.org/ufsykzlant")
+        
+        # Automatically bypass Content Warning / Preference wall immediately
+        time.sleep(1)
+        handle_tab_content_warning(tab)
+
+        # Wait briefly and verify generator frame is ready
+        generator_frame = None
+        js_check = """
+        try {
+            let hasIn = document.querySelector('textarea.paragraph-input') !== null || document.querySelector('textarea[data-name="description"]') !== null;
+            let hasBtn = document.getElementById('generateButtonEl') !== null || document.querySelector('[data-name="generateButton"]') !== null || document.querySelector('button[id*="generate" i]') !== null;
+            return hasIn && hasBtn;
+        } catch(e) { return false; }
+        """
+        for _ in range(30):
+            handle_tab_content_warning(tab)
+            for f in client_instance.core._get_all_frames(tab):
+                try:
+                    if f.run_js(js_check):
+                        generator_frame = f
+                        break
+                except:
+                    pass
+            if generator_frame:
+                break
+            time.sleep(0.5)
+
         tab_pool.append({
             "id": 0,
             "tab": tab,
@@ -115,7 +206,7 @@ def initialize_browser_client():
             "current_gen_id": None,
             "is_extra": False
         })
-        print("[STARTUP-THREAD] Primary tab ready. Signaling server ready.")
+        print(f"[STARTUP-THREAD] Primary tab ready (generator ready: {generator_frame is not None}). Signaling server ready.")
         pool_initialized.set()
     except Exception as e:
         pool_error = str(e)
@@ -130,13 +221,7 @@ async def lifespan(app: FastAPI):
     
     yield  # Let the FastAPI app run
     
-    if client_instance:
-        print("[SHUTDOWN] Closing browser client...")
-        try:
-            client_instance.close()
-            print("[SHUTDOWN] Closed.")
-        except Exception as e:
-            print("[SHUTDOWN] Error closing client:", e)
+    cleanup_all_browsers()
 
 # 2. FastAPI Setup
 app = FastAPI(
@@ -146,9 +231,79 @@ app = FastAPI(
 )
 
 
-# 3. Active NSFW Bypass & Auto-Dismiss JavaScript
+# 3. Active Content Warning & NSFW Bypass JavaScript
 BYPASS_NSFW_JS = """
 try {
+    // A. Set localStorage preferences upfront
+    try {
+        if (typeof localStorage !== 'undefined') {
+            localStorage.sensitiveContentVisibility = 'warn';
+            if (typeof window !== 'undefined' && window.location) {
+                if (window.location.pathname) {
+                    localStorage['acceptedContentWarningForPage:' + window.location.pathname] = '1';
+                }
+                localStorage['acceptedContentWarningForPage:/ufsykzlant'] = '1';
+            }
+        }
+    } catch(e) {}
+
+    // B. Handle Perchance Content Warning / Preference Wall
+    let facade = document.getElementById('contentWarningFacadeEl');
+    let prefPanel = document.getElementById('contentWarningPreferencesPanelEl');
+    let warnPanel = document.getElementById('contentWarningPanelEl');
+    let prefLink = document.getElementById('changePreferencesLinkEl');
+    let showBtn = document.getElementById('showContentBtn');
+    let sel = document.getElementById('sensitiveContentVisibilityEl');
+    let cb = document.getElementById('ageVerificationCheckboxEl');
+    let ctn = document.getElementById('contentWarningAgeVerificationCtn');
+
+    if (facade || prefPanel || warnPanel || prefLink || showBtn || sel) {
+        // Step 1: Show preferences panel
+        if (typeof showPreferences === 'function') {
+            try { showPreferences(); } catch(e) {}
+        } else if (prefLink) {
+            prefLink.click();
+        }
+
+        // Step 2: Set dropdown to 'warn'
+        if (sel) {
+            sel.value = 'warn';
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+            sel.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+
+        // Step 3: Check 'I am over 18 years old' checkbox
+        if (ctn) ctn.hidden = false;
+        if (cb) {
+            cb.checked = true;
+            cb.dispatchEvent(new Event('change', { bubbles: true }));
+            cb.dispatchEvent(new Event('click', { bubbles: true }));
+        }
+
+        // Step 4: Click Save button
+        if (typeof savePreferences === 'function') {
+            try { savePreferences(); } catch(e) {}
+        } else {
+            let saveBtn = document.querySelector('#contentWarningPreferencesPanelEl button, button[onclick*="savePreferences"]');
+            if (saveBtn) saveBtn.click();
+        }
+
+        // Step 5: Click 'I am over 18 - Show Content' button
+        if (showBtn) {
+            showBtn.hidden = false;
+            showBtn.click();
+        }
+
+        // Step 6: Trigger showPageTitle and clean up facade if present
+        if (typeof showPageTitle === 'function') {
+            try { showPageTitle(); } catch(e) {}
+        }
+        if (facade && facade.parentNode) {
+            facade.remove();
+        }
+    }
+
+    // Helper functions for React synthetic inputs
     function setReactVal(el, val) {
         if (!el) return;
         let prototype = Object.getPrototypeOf(el);
@@ -183,7 +338,7 @@ try {
         el.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
-    // 1. Detect standard safety blocked text and click change settings / warning button
+    // C. Detect standard safety blocked text and click change settings / warning button
     let contentGuard = document.querySelector('#contentGuardEl, [class*="contentGuard"], .nsfw-warning');
     if (contentGuard && (contentGuard.offsetWidth > 0 || contentGuard.getBoundingClientRect().width > 0)) {
         let btn = contentGuard.querySelector('button, .button, [role="button"]');
@@ -193,15 +348,16 @@ try {
         }
     }
     
-    // 2. Locate Settings modal container and check 18+ boxes (in case it opened)
+    // D. Locate Settings modal container and check 18+ boxes (in case it opened)
     let selects = document.querySelectorAll('select');
-    for (let sel of selects) {
-        if (sel.innerText.toLowerCase().includes('pg-13') || sel.innerText.toLowerCase().includes('disable filter')) {
-            if (sel.value !== 'disable filter permanently' && sel.value !== 'ref:optionKeyName:Disable filter permanently') {
-                for (let i = 0; i < sel.options.length; i++) {
-                    let optText = sel.options[i].text.toLowerCase();
+    for (let s of selects) {
+        if (s.id === 'sensitiveContentVisibilityEl') continue;
+        if (s.innerText.toLowerCase().includes('pg-13') || s.innerText.toLowerCase().includes('disable filter')) {
+            if (s.value !== 'disable filter permanently' && s.value !== 'ref:optionKeyName:Disable filter permanently') {
+                for (let i = 0; i < s.options.length; i++) {
+                    let optText = s.options[i].text.toLowerCase();
                     if (optText.includes('permanently')) {
-                        setReactVal(sel, sel.options[i].value);
+                        setReactVal(s, s.options[i].value);
                         console.log("BYPASS: Selected disable filter permanently");
                         break;
                     }
@@ -210,20 +366,21 @@ try {
         }
     }
     
-    // 3. Find check box for over 18 years old
+    // E. Find check box for over 18 years old in general modals
     let checkboxes = document.querySelectorAll('input[type="checkbox"]');
-    for (let cb of checkboxes) {
+    for (let c of checkboxes) {
+        if (c.id === 'ageVerificationCheckboxEl') continue;
         let labelText = '';
-        if (cb.parentNode) labelText = cb.parentNode.innerText.toLowerCase();
+        if (c.parentNode) labelText = c.parentNode.innerText.toLowerCase();
         if (labelText.includes('18') || labelText.includes('over') || labelText.includes('adult') || labelText.includes('old') || labelText.includes('age')) {
-            if (!cb.checked) {
-                setReactChecked(cb, true);
+            if (!c.checked) {
+                setReactChecked(c, true);
                 console.log("BYPASS: Checked over 18 checkbox");
             }
         }
     }
     
-    // 4. Click Save button on the warning
+    // F. Click Save button on the warning
     let btns = document.querySelectorAll('button, .button, [role="button"], input[type="button"]');
     for (let b of btns) {
         let t = (b.innerText || b.value || '').toLowerCase();
@@ -235,6 +392,22 @@ try {
     
 } catch(e) {}
 """
+
+def handle_tab_content_warning(tab):
+    """
+    Executes content warning and preference bypass on the tab and all reachable frames.
+    """
+    try:
+        tab.run_js(BYPASS_NSFW_JS)
+        if client_instance and hasattr(client_instance, 'core'):
+            for f in client_instance.core._get_all_frames(tab):
+                try:
+                    f.run_js(BYPASS_NSFW_JS)
+                except:
+                    pass
+    except Exception as e:
+        print("[BYPASS] Error executing bypass:", e)
+
 
 
 
@@ -324,7 +497,8 @@ def generate_image_stream(payload: GenerateRequest):
                 new_id = int(time.time() * 1000) # Unique temp ID
                 print(f"[DYNAMIC-SPAWN] Main tab busy. Spawning temporary extra tab (ID: {new_id})...")
                 new_tab = client_instance.core.page.new_tab("https://perchance.org/ufsykzlant")
-                time.sleep(2)
+                time.sleep(1)
+                handle_tab_content_warning(new_tab)
                 item = {
                     "id": new_id,
                     "tab": new_tab,
@@ -372,9 +546,10 @@ def generate_image_stream(payload: GenerateRequest):
                 print("[SSE] Internet connection restored. Recovering tab...")
                 try:
                     active_tab.get("https://perchance.org/ufsykzlant")
+                    handle_tab_content_warning(active_tab)
                 except:
                     pass
-                time.sleep(5)
+                time.sleep(4)
             
             # Check tab frame
             generator_frame = None
@@ -385,13 +560,18 @@ def generate_image_stream(payload: GenerateRequest):
                 return hasIn && hasBtn;
             } catch(e) { return false; }
             """
-            for f in client_instance.core._get_all_frames(active_tab):
-                try:
-                    if f.run_js(js_check):
-                        generator_frame = f
-                        break
-                except:
-                    pass
+            for _ in range(10):
+                handle_tab_content_warning(active_tab)
+                for f in client_instance.core._get_all_frames(active_tab):
+                    try:
+                        if f.run_js(js_check):
+                            generator_frame = f
+                            break
+                    except:
+                        pass
+                if generator_frame:
+                    break
+                time.sleep(0.5)
                     
             if not generator_frame:
                 # Reload or refresh tab as fail-safe
@@ -403,6 +583,7 @@ def generate_image_stream(payload: GenerateRequest):
                         active_tab.get("https://perchance.org/ufsykzlant")
                     else:
                         active_tab = client_instance.core.page.new_tab("https://perchance.org/ufsykzlant")
+                    handle_tab_content_warning(active_tab)
                     allocated_tab_info["tab"] = active_tab
                 except Exception as tab_ex:
                     print("[SSE] Browser session fully lost. Re-initializing core driver page...", tab_ex)
@@ -412,27 +593,29 @@ def generate_image_stream(payload: GenerateRequest):
                         active_tab.get("https://perchance.org/ufsykzlant")
                     else:
                         active_tab = client_instance.core.page.new_tab("https://perchance.org/ufsykzlant")
+                    handle_tab_content_warning(active_tab)
                     allocated_tab_info["tab"] = active_tab
                 
-                time.sleep(6)
-                for f in client_instance.core._get_all_frames(active_tab):
-                    try:
-                        if f.run_js(js_check):
-                            generator_frame = f
-                            break
-                    except:
-                        pass
+                time.sleep(4)
+                for _ in range(10):
+                    handle_tab_content_warning(active_tab)
+                    for f in client_instance.core._get_all_frames(active_tab):
+                        try:
+                            if f.run_js(js_check):
+                                generator_frame = f
+                                break
+                        except:
+                            pass
+                    if generator_frame:
+                        break
+                    time.sleep(0.5)
                         
             if not generator_frame:
                 yield sse_pack("error", "Failed to locate core generator canvas iframe.")
                 return
 
             # Apply Content Safety settings dynamically beforehand on all frames
-            for f in client_instance.core._get_all_frames(active_tab):
-                try:
-                    f.run_js(BYPASS_NSFW_JS)
-                except:
-                    pass
+            handle_tab_content_warning(active_tab)
 
             # Stage 3: Injecting Prompts and Selectors
             yield sse_pack("stage", {"step": 3, "text": "Injecting multi-prompt styles..."})
