@@ -298,7 +298,12 @@
                             <!-- Engine Notice Banner -->
                             <div class="engine-notice-banner">
                                 <i class="fa-solid fa-circle-info"></i>
-                                <span>A background Chrome window runs our engine — don't worry, it will close automatically when you close the server.</span>
+                                <div class="engine-notice-content">
+                                    <span>The browser runs in the background. If the image provider asks for verification, complete it in the remote browser.</span>
+                                    <button type="button" id="browserVerificationBtn" class="utility-text-btn" hidden>
+                                        <i class="fa-solid fa-arrow-up-right-from-square"></i> Open verification browser
+                                    </button>
+                                </div>
                             </div>
                         </div>
                     </form>

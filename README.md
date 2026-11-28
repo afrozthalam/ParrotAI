@@ -51,7 +51,7 @@ PARROT.ai uses a **Split Browser Proxy Automation Architecture**. Instead of dir
 ## 🛠️ Technology Stack
 
 *   **Backend:** Python, FastAPI, Uvicorn
-*   **Browser Control:** DrissionPage (bypasses Cloudflare bot checks by driving a real Chrome browser)
+*   **Browser Control:** DrissionPage and Chrome, with optional noVNC access for manual verification on headless Linux hosts
 *   **Frontend:** HTML5, Vanilla CSS3 (Obsidian Mint theme), Vanilla JavaScript (ES6)
 *   **Storage:** Browser Local Storage (keeps history lists persistent without a database)
 
@@ -80,6 +80,16 @@ PARROT.ai uses a **Split Browser Proxy Automation Architecture**. Instead of dir
     ```
 
 Once the loading overlay disappears (which means the background Chrome tab has successfully warmed up), you are ready to generate images!
+
+### Manual verification in Codespaces or headless Linux
+
+Install the virtual-display and noVNC tools:
+
+```bash
+sudo apt-get install -y xvfb x11vnc novnc websockify
+```
+
+On headless Linux, the app starts a virtual desktop and exposes its noVNC browser on port `6080`. Forward port `6080` in VS Code/Codespaces and keep it **Private**; it provides keyboard and mouse control of the browser. Click **Open verification browser** in the app, complete any provider prompt, then retry image creation.
 
 ---
 

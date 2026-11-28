@@ -455,7 +455,7 @@ document.addEventListener("DOMContentLoaded", () => {
         // Reset progress loading bar elements
         if (loadingProgressBar) loadingProgressBar.style.width = "0%";
         if (loadingProgressPercent) loadingProgressPercent.textContent = "0%";
-        if (loadingProgressStep) loadingProgressStep.textContent = "Connecting to PARROT.ai core...";
+        updateLoadingBar(5, "Connecting to PARROT.ai core...");
 
         // Configure viewport skeleton grids & switch views
         setupViewportGridSkeletons(numImages);
@@ -491,9 +491,6 @@ document.addEventListener("DOMContentLoaded", () => {
             const decoder = new TextDecoder("utf-8");
             let buffer = "";
             let currentEvent = null;
-
-            // Handshake stage
-            updateLoadingBar(20, "Securing creation tunnel...");
 
             while (true) {
                 const { value, done } = await reader.read();
@@ -559,7 +556,9 @@ document.addEventListener("DOMContentLoaded", () => {
             const step = data.step;
             const message = data.message || data.text || "";
             
-            if (step === 1) {
+            if (step === 0) {
+                updateLoadingBar(5, message || "Waiting for an available generation slot...");
+            } else if (step === 1) {
                 updateLoadingBar(10, message || "Acquiring generation lock slot...");
             } else if (step === 2) {
                 updateLoadingBar(35, message || "Navigating sandbox session...");
@@ -1051,6 +1050,24 @@ document.addEventListener("DOMContentLoaded", () => {
     // Startup Sync Loader
     const startupOverlay = document.getElementById("startupOverlay");
     const startupStatusText = document.getElementById("startupStatusText");
+    const browserVerificationBtn = document.getElementById("browserVerificationBtn");
+
+    if (browserVerificationBtn) {
+        browserVerificationBtn.addEventListener("click", () => {
+            const verificationUrl = new URL(window.location.href);
+            const codespacesHost = verificationUrl.hostname.match(/^(.*)-\d+(\.app\.github\.dev)$/);
+            if (codespacesHost) {
+                verificationUrl.hostname = `${codespacesHost[1]}-6080${codespacesHost[2]}`;
+                verificationUrl.port = "";
+            } else {
+                verificationUrl.port = "6080";
+            }
+            verificationUrl.pathname = "/vnc.html";
+            verificationUrl.search = "?autoconnect=1&resize=scale";
+            verificationUrl.hash = "";
+            window.open(verificationUrl.toString(), "_blank", "noopener,noreferrer");
+        });
+    }
     
     async function checkBackendStatus() {
         if (!startupOverlay) return;
@@ -1058,6 +1075,9 @@ document.addEventListener("DOMContentLoaded", () => {
             const response = await fetch("/api/status");
             if (response.ok) {
                 const data = await response.json();
+                if (browserVerificationBtn) {
+                    browserVerificationBtn.hidden = !data.remote_verification_available;
+                }
                 if (data.ready) {
                     startupOverlay.classList.remove("active");
                     setTimeout(() => {
