@@ -10,6 +10,7 @@ import time
 import base64
 import threading
 import urllib.request
+import shutil
 from typing import Optional, Dict, Any, List
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -33,6 +34,101 @@ client_instance = None
 active_browser_pids = set()
 _cleanup_lock = threading.Lock()
 _cleaned_up = False
+remote_desktop_processes = []
+remote_desktop_active = False
+remote_desktop_error = None
+
+def stop_remote_desktop():
+    global remote_desktop_active
+    for process in reversed(remote_desktop_processes):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+    remote_desktop_processes.clear()
+    remote_desktop_active = False
+
+def start_remote_desktop():
+    global remote_desktop_active
+    if os.name == 'nt' or os.environ.get("DISPLAY"):
+        return False
+
+    commands = {
+        "Xvfb": shutil.which("Xvfb"),
+        "x11vnc": shutil.which("x11vnc"),
+        "websockify": shutil.which("websockify"),
+    }
+    novnc_dir = "/usr/share/novnc"
+    missing = [name for name, path in commands.items() if not path]
+    if not os.path.isfile(os.path.join(novnc_dir, "vnc.html")):
+        missing.append("novnc")
+    if missing:
+        raise RuntimeError(f"Missing remote verification tools: {', '.join(missing)}")
+
+    display = os.environ.get("PARROT_VIRTUAL_DISPLAY", ":99")
+    if not display.startswith(":"):
+        raise ValueError("PARROT_VIRTUAL_DISPLAY must use the :N display format.")
+    display_number = display[1:].split(".", 1)[0]
+    display_socket = f"/tmp/.X11-unix/X{display_number}"
+    started = []
+
+    try:
+        xvfb = subprocess.Popen(
+            [commands["Xvfb"], display, "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
+            stdout=subprocess.DEVNULL,
+        )
+        started.append(xvfb)
+        for _ in range(50):
+            if xvfb.poll() is not None:
+                raise RuntimeError(f"Xvfb exited with code {xvfb.returncode}.")
+            if os.path.exists(display_socket):
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("Timed out waiting for the virtual display.")
+
+        x11vnc = subprocess.Popen(
+            [
+                commands["x11vnc"], "-display", display, "-localhost", "-forever",
+                "-shared", "-nopw", "-rfbport", "5900", "-quiet",
+            ],
+            stdout=subprocess.DEVNULL,
+        )
+        started.append(x11vnc)
+        time.sleep(0.25)
+        if x11vnc.poll() is not None:
+            raise RuntimeError(f"x11vnc exited with code {x11vnc.returncode}.")
+
+        websockify = subprocess.Popen(
+            [
+                commands["websockify"], "--web", novnc_dir,
+                "127.0.0.1:6080", "127.0.0.1:5900",
+            ],
+            stdout=subprocess.DEVNULL,
+        )
+        started.append(websockify)
+        time.sleep(0.25)
+        if websockify.poll() is not None:
+            raise RuntimeError(f"websockify exited with code {websockify.returncode}.")
+
+        os.environ["DISPLAY"] = display
+        remote_desktop_processes.extend(started)
+        remote_desktop_active = True
+        print("[REMOTE-DESKTOP] noVNC is listening on loopback port 6080; keep its forwarded port private.")
+        return True
+    except Exception:
+        for process in reversed(started):
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+        raise
 
 def cleanup_all_browsers():
     global client_instance, _cleaned_up
@@ -58,6 +154,7 @@ def cleanup_all_browsers():
             except Exception:
                 pass
         active_browser_pids.clear()
+        stop_remote_desktop()
         print("[SHUTDOWN] All background browser instances successfully terminated.")
 
 # Register atexit and signal handlers
@@ -104,6 +201,16 @@ def custom_init_driver(self, proxy=None):
     print("[PROXY-PATCH] Initializing custom Chromium browser with auto_port...")
     options = ChromiumOptions()
     options.auto_port() # Allocate an available port automatically
+    browser_path = None
+    for name in (
+        "chrome", "chromium", "google-chrome", "google-chrome-stable",
+        "google-chrome-unstable", "google-chrome-beta"
+    ):
+        browser_path = shutil.which(name)
+        if browser_path:
+            break
+    if browser_path:
+        options.set_browser_path(browser_path)
     
     if self.headless:
         options.headless(True)
@@ -115,7 +222,8 @@ def custom_init_driver(self, proxy=None):
     else:
         options.headless(False)
         options.set_argument("--window-size=1024,768")
-        options.set_argument("--window-position=-2000,-2000")
+        if not remote_desktop_active:
+            options.set_argument("--window-position=-2000,-2000")
         
     options.set_argument("--disable-blink-features=AutomationControlled")
     options.set_pref('profile.default_content_setting_values.popups', 2)
@@ -137,7 +245,7 @@ def custom_init_driver(self, proxy=None):
         print(f"[PROXY-PATCH] Tracked background browser PID: {self.page.process_id}")
     self.page.get("about:blank")
     
-    if not self.headless:
+    if not self.headless and not remote_desktop_active:
         try:
             print("[PROXY-PATCH] Ensuring browser window is placed off-screen...")
             self.page.set.window.size(1024, 768)
@@ -154,17 +262,19 @@ perchancy.core.BrowserCore.init_driver = custom_init_driver
 pool_initialized = threading.Event()
 pool_error = None
 tab_pool = []
+tab_pool_lock = threading.Lock()
 
 def initialize_browser_client():
     global client_instance, tab_pool, pool_error, _cleaned_up
     try:
         _cleaned_up = False
-        print("[STARTUP-THREAD] Starting persistent Perchance headful client...")
+        headless = os.name != 'nt' and not os.environ.get("DISPLAY")
+        print(f"[STARTUP-THREAD] Starting persistent Perchance {'headless' if headless else 'headful'} client...")
         pool_initialized.clear()
         pool_error = None
         tab_pool = []
         
-        client_instance = perchancy.Client(headless=False)
+        client_instance = perchancy.Client(headless=headless)
         print("[STARTUP-THREAD] Initializing core driver instance...")
         client_instance.core.init_driver()
         
@@ -215,6 +325,12 @@ def initialize_browser_client():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global client_instance
+    global remote_desktop_error
+    try:
+        start_remote_desktop()
+    except Exception as e:
+        remote_desktop_error = str(e)
+        print("[REMOTE-DESKTOP] Manual browser verification is unavailable:", e)
     print("[STARTUP] Spawning browser pool initialization thread...")
     thread = threading.Thread(target=initialize_browser_client, daemon=True)
     thread.start()
@@ -478,54 +594,50 @@ def generate_image_stream(payload: GenerateRequest):
     button_selector = "#generateButtonEl"
     output_selectors = ["img", "canvas"]
 
-    # Search for an available tab or queue up to 60 seconds
-    allocated_tab_info = None
-    wait_start = time.time()
-    while time.time() - wait_start < 60.0:
-        # Check if the main tab (id == 0) is available and try to acquire it
-        for item in tab_pool:
-            if item.get("id") == 0:
-                if item["lock"].acquire(blocking=False):
-                    allocated_tab_info = item
-                    break
-        if allocated_tab_info:
-            break
-            
-        # If the main tab is busy, spawn another tab on demand (up to 5 concurrent tabs total)
-        if len(tab_pool) < 5:
-            try:
-                new_id = int(time.time() * 1000) # Unique temp ID
-                print(f"[DYNAMIC-SPAWN] Main tab busy. Spawning temporary extra tab (ID: {new_id})...")
-                new_tab = client_instance.core.page.new_tab("https://perchance.org/ufsykzlant")
-                time.sleep(1)
-                handle_tab_content_warning(new_tab)
-                item = {
-                    "id": new_id,
-                    "tab": new_tab,
-                    "lock": threading.Lock(),
-                    "current_gen_id": None,
-                    "is_extra": True
-                }
-                item["lock"].acquire()
-                tab_pool.append(item)
-                allocated_tab_info = item
-                break
-            except Exception as e:
-                print(f"[DYNAMIC-SPAWN] Error spawning extra tab: {e}")
-                
-        time.sleep(0.5)
-        
-    if not allocated_tab_info:
-        raise HTTPException(status_code=503, detail="All generation slots are currently busy. Please try again in a few moments.")
-
     def event_generator():
         import uuid
         this_gen_id = str(uuid.uuid4())
-        allocated_tab_info["current_gen_id"] = this_gen_id
-        
-        # Track active tab context
-        active_tab = allocated_tab_info["tab"]
+        allocated_tab_info = None
         try:
+            yield sse_pack("stage", {"step": 0, "text": "Waiting for an available generation slot..."})
+            wait_start = time.time()
+            while time.time() - wait_start < 60.0:
+                with tab_pool_lock:
+                    for item in tab_pool:
+                        if item.get("id") == 0 and item["lock"].acquire(blocking=False):
+                            allocated_tab_info = item
+                            break
+
+                    if not allocated_tab_info and len(tab_pool) < 5:
+                        try:
+                            new_id = int(time.time() * 1000)
+                            print(f"[DYNAMIC-SPAWN] Main tab busy. Spawning temporary extra tab (ID: {new_id})...")
+                            new_tab = client_instance.core.page.new_tab("https://perchance.org/ufsykzlant")
+                            time.sleep(1)
+                            handle_tab_content_warning(new_tab)
+                            allocated_tab_info = {
+                                "id": new_id,
+                                "tab": new_tab,
+                                "lock": threading.Lock(),
+                                "current_gen_id": None,
+                                "is_extra": True
+                            }
+                            allocated_tab_info["lock"].acquire()
+                            tab_pool.append(allocated_tab_info)
+                        except Exception as e:
+                            print(f"[DYNAMIC-SPAWN] Error spawning extra tab: {e}")
+
+                if allocated_tab_info:
+                    break
+                time.sleep(0.5)
+
+            if not allocated_tab_info:
+                yield sse_pack("error", "All generation slots are currently busy. Please try again in a few moments.")
+                return
+
+            allocated_tab_info["current_gen_id"] = this_gen_id
+            active_tab = allocated_tab_info["tab"]
+
             # Stage 1: Slot Acquired
             yield sse_pack("stage", {"step": 1, "text": f"Slot acquired on session tab {allocated_tab_info['id'] + 1}..."})
             
@@ -613,6 +725,24 @@ def generate_image_stream(payload: GenerateRequest):
             if not generator_frame:
                 yield sse_pack("error", "Failed to locate core generator canvas iframe.")
                 return
+
+            verification_check_js = """
+            try {
+                return (document.body?.innerText || "").toLowerCase().includes("anti-bot verification failed");
+            } catch(e) {
+                return false;
+            }
+            """
+            for frame in client_instance.core._get_all_frames(active_tab):
+                try:
+                    if frame.run_js(verification_check_js):
+                        yield sse_pack(
+                            "error",
+                            "The image provider rejected browser verification. Try again later or use a provider-supported session."
+                        )
+                        return
+                except:
+                    pass
 
             # Apply Content Safety settings dynamically beforehand on all frames
             handle_tab_content_warning(active_tab)
@@ -906,6 +1036,17 @@ def generate_image_stream(payload: GenerateRequest):
                     print(f"[SSE] Newer generation request detected on tab {allocated_tab_info['id'] + 1}. Safely aborting this obsolete run.")
                     break
 
+                for frame in client_instance.core._get_all_frames(active_tab):
+                    try:
+                        if frame.run_js(verification_check_js):
+                            yield sse_pack(
+                                "error",
+                                "The image provider rejected browser verification. Try again later or use a provider-supported session."
+                            )
+                            return
+                    except:
+                        pass
+
                 # Internet connectivity auto-recovery check mid-process
                 if not is_internet_available():
                     yield sse_pack("stage", {"step": 4, "text": "Connection interrupted. Pausing synthesis..."})
@@ -1005,34 +1146,41 @@ def generate_image_stream(payload: GenerateRequest):
             print("[SSE] Error occurred in generator loop:", ex)
             yield sse_pack("error", str(ex))
         finally:
-            is_extra = allocated_tab_info.get("is_extra", False)
-            if is_extra:
-                print(f"[SSE] Cleaning up temporary extra tab (ID: {allocated_tab_info['id']})...")
-                try:
-                    if allocated_tab_info in tab_pool:
-                        tab_pool.remove(allocated_tab_info)
-                except Exception as e:
-                    print("[SSE] Error removing tab from pool:", e)
-                try:
-                    allocated_tab_info["tab"].close()
-                except Exception as e:
-                    print("[SSE] Error closing tab:", e)
-                try:
+            if allocated_tab_info:
+                if allocated_tab_info.get("is_extra", False):
+                    print(f"[SSE] Cleaning up temporary extra tab (ID: {allocated_tab_info['id']})...")
+                    try:
+                        with tab_pool_lock:
+                            if allocated_tab_info in tab_pool:
+                                tab_pool.remove(allocated_tab_info)
+                    except Exception as e:
+                        print("[SSE] Error removing tab from pool:", e)
+                    try:
+                        allocated_tab_info["tab"].close()
+                    except Exception as e:
+                        print("[SSE] Error closing tab:", e)
+                    try:
+                        allocated_tab_info["lock"].release()
+                    except:
+                        pass
+                else:
+                    print("[SSE] Releasing session lock on main tab...")
                     allocated_tab_info["lock"].release()
-                except:
-                    pass
-            else:
-                print("[SSE] Releasing session lock on main tab...")
-                allocated_tab_info["lock"].release()
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/status")
 def get_browser_status():
     return {
         "ready": pool_initialized.is_set(),
-        "error": pool_error
+        "error": pool_error,
+        "remote_verification_available": remote_desktop_active,
+        "remote_verification_error": remote_desktop_error,
     }
 
 
@@ -1053,4 +1201,4 @@ def read_root():
 if __name__ == "__main__":
     import uvicorn
     # Now `python app.py` will start the server!
-    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)
